@@ -477,6 +477,34 @@ end
     end
 end
 
+@testset "workspace-wide [sources]: undo restores the workspace root" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "77777777-7777-7777-7777-777777777777"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "[workspace]\nprojects = [\"member\"]\n")
+            mkpath("member")
+            write(joinpath("member", "Project.toml"), "[deps]\n")
+            with_current_env() do
+                Pkg.activate("member")
+                Pkg.resolve()
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                Pkg.undo()
+                # The source written to the root must be undone along with the member's dep.
+                @test !haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                @test !haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "deps", Dict()), "ExtDep")
+            end
+        end
+    end
+end
+
 @testset "selective workspace instantiate" begin
     mktempdir() do dir
         path = copy_test_package(dir, "WorkspaceTestInstantiate")

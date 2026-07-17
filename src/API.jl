@@ -1846,6 +1846,7 @@ struct UndoSnapshot
     date::DateTime
     project::Types.Project
     manifest::Types.Manifest
+    workspace::Dict{String, Types.Project}
 end
 mutable struct UndoState
     idx::Int
@@ -1870,10 +1871,10 @@ function add_snapshot_to_undo(env = nothing)
         UndoState()
     end
     # Is the current state the same as the previous one, do nothing
-    if !isempty(state.entries) && env.project == env.original_project && env.manifest.deps == env.original_manifest.deps
+    if !isempty(state.entries) && env.project == env.original_project && env.manifest.deps == env.original_manifest.deps && env.workspace == env.original_workspace
         return
     end
-    snapshot = UndoSnapshot(now(), env.project, env.manifest)
+    snapshot = UndoSnapshot(now(), env.project, env.manifest, deepcopy(env.workspace))
     deleteat!(state.entries, 1:(state.idx - 1))
     pushfirst!(state.entries, snapshot)
     state.idx = 1
@@ -1891,8 +1892,17 @@ function redo_undo(ctx, mode::Symbol, direction::Int)
 
     state.idx += direction
     snapshot = state.entries[state.idx]
+    current_workspace = ctx.env.workspace
     ctx.env.manifest, ctx.env.project = snapshot.manifest, snapshot.project
+    ctx.env.workspace = snapshot.workspace
     write_env(ctx.env; update_undo = false)
+    # Restore any workspace member project that the snapshot changed (for example a
+    # source that had been written to the workspace root).
+    for (project_file, project) in snapshot.workspace
+        project.readonly && continue
+        prev = get(current_workspace, project_file, nothing)
+        (prev === nothing || prev != project) && Types.write_project(project, project_file)
+    end
     return Operations.show_update(ctx.env, ctx.registries; io = ctx.io)
 end
 
