@@ -415,6 +415,7 @@ mutable struct EnvCache
     # What these where at creation of the EnvCache
     original_project::Project
     original_manifest::Manifest
+    original_workspace::Dict{String, Project}
 end
 
 function EnvCache(env::Union{Nothing, String} = nothing)
@@ -464,6 +465,7 @@ function EnvCache(env::Union{Nothing, String} = nothing)
         manifest,
         deepcopy(project),
         deepcopy(manifest),
+        deepcopy(workspace),
     )
 
     return env′
@@ -1391,6 +1393,56 @@ manifest_info(::Manifest, uuid::Nothing) = nothing
 function manifest_info(manifest::Manifest, uuid::UUID)::Union{PackageEntry, Nothing}
     return get(manifest, uuid, nothing)
 end
+
+# Build the `[sources]` table entry for a dependency from its resolved manifest entry,
+# with any path made relative to `project_file`.
+function source_entry(entry::PackageEntry, project_file::String, manifest_file::String)
+    if entry.path !== nothing
+        return Dict("path" => manifest_path_to_project_path(project_file, manifest_file, entry.path))
+    end
+    d = Dict{String, String}()
+    entry.repo.source !== nothing && (d["url"] = entry.repo.source)
+    entry.repo.rev !== nothing && (d["rev"] = entry.repo.rev)
+    entry.repo.subdir !== nothing && (d["subdir"] = entry.repo.subdir)
+    return d
+end
+
+# The workspace projects from the root down to the active project (root first, active
+# last), matching the ancestor project files against the loaded workspace.
+function project_chain_root_to_active(env::EnvCache)
+    chain = Tuple{String, Project}[(env.project_file, env.project)]
+    project_file = Base.base_project(chain[1][1])
+    while project_file !== nothing
+        matched = nothing
+        for (workspace_file, workspace_project) in env.workspace
+            if safe_realpath(workspace_file) == safe_realpath(project_file)
+                matched = (workspace_file, workspace_project)
+                break
+            end
+        end
+        matched === nothing && break
+        pushfirst!(chain, matched)
+        project_file = Base.base_project(matched[1])
+    end
+    return chain
+end
+
+# A project is writable if the user has not marked it readonly and the filesystem allows it.
+function project_is_writable(project::Project, project_file::String)
+    project.readonly && return false
+    target = isfile(project_file) ? project_file : dirname(project_file)
+    return Base.Filesystem.iswritable(target)
+end
+
+# First writable project from the root down, falling back to the active project (last
+# in the chain) when nothing above it is writable.
+function first_writable_project(chain::Vector{Tuple{String, Project}})
+    for (project_file, project) in chain
+        project_is_writable(project, project_file) && return (project_file, project)
+    end
+    return chain[end]
+end
+
 function write_env(
         env::EnvCache; update_undo = true,
         skip_writing_project::Bool = false,
@@ -1401,6 +1453,18 @@ function write_env(
     # entry for it only duplicates information the workspace already provides. Honor
     # such an entry if the user already authored one, but never synthesize a new one.
     workspace_uuids = Set{UUID}(p.uuid for p in values(env.workspace) if p.uuid !== nothing)
+
+    # Names already sourced somewhere in the workspace (on disk). Existing sources are
+    # left where the user put them; only newly created ones are placed.
+    existing_source_names = Set{String}(keys(env.original_project.sources))
+    for (_, project) in env.workspace
+        union!(existing_source_names, keys(project.sources))
+    end
+
+    # Projects from the workspace root down to the active project (root first). A newly
+    # created source is written to the first writable one, so external sources collect
+    # near the top of the workspace.
+    chain = project_chain_root_to_active(env)
 
     # Verify that the generated manifest is consistent with `sources`
     for (pkg, uuid) in env.project.deps
@@ -1418,19 +1482,22 @@ function write_env(
                 @assert entry.repo.subdir == repo.subdir
             end
         end
-        if entry !== nothing
-            if entry.path !== nothing
-                # Convert path from manifest-relative to project-relative before writing
-                project_relative_path = manifest_path_to_project_path(env.project_file, env.manifest_file, entry.path)
-                env.project.sources[pkg] = Dict("path" => project_relative_path)
-            elseif entry.repo != GitRepo()
-                d = Dict{String, String}()
-                entry.repo.source !== nothing && (d["url"] = entry.repo.source)
-                entry.repo.rev !== nothing && (d["rev"] = entry.repo.rev)
-                entry.repo.subdir !== nothing && (d["subdir"] = entry.repo.subdir)
-                env.project.sources[pkg] = d
-            end
+        entry === nothing && continue
+        (entry.path !== nothing || entry.repo != GitRepo()) || continue
+
+        # Decide which project holds this source.
+        if haskey(env.original_project.sources, pkg)
+            # Already in the active project: keep it there.
+            target_file, target_project = env.project_file, env.project
+        elseif pkg in existing_source_names
+            # Already held by another project in the workspace: leave it there.
+            continue
+        else
+            # A newly created source goes to the first writable project from the root down.
+            target_file, target_project = first_writable_project(chain)
         end
+
+        target_project.sources[pkg] = source_entry(entry, target_file, env.manifest_file)
     end
 
     # Check if the environment is readonly before attempting to write
@@ -1440,6 +1507,15 @@ function write_env(
 
     if (env.project != env.original_project) && (!skip_writing_project)
         write_project(env, skip_readonly_check)
+    end
+    # Persist any workspace project the operation changed: a source placed here, or one
+    # removed because its package is no longer part of the workspace. Readonly projects
+    # are never rewritten.
+    for (workspace_file, workspace_project) in env.workspace
+        original = get(env.original_workspace, workspace_file, nothing)
+        (original === nothing || workspace_project != original) || continue
+        project_is_writable(workspace_project, workspace_file) || continue
+        write_project(workspace_project, workspace_file)
     end
     if env.manifest != env.original_manifest
         write_manifest(env)

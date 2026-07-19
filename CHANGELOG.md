@@ -1,6 +1,11 @@
 Pkg v1.14 Release Notes
 =======================
 
+- When `add`ing/`dev`ing a new `[sources]` entry for a package from outside the workspace, the entry is now written
+  to the first writable project from the workspace root down to the active project, rather than always to the active
+  project. This will make it simpler for users to find a source entry in the future as previously they had to look
+  into alls environments in the workspace to see whether a source entry is effective. Conflicting source entries will
+  be easier to avoid, too. Existing `[sources]` entries are kept.
 - Pkg no longer creates a `[sources]` entry for a dependency that is itself a project in the same workspace. Such a
   dependency is already located through workspace membership, so the entry was redundant. Existing `[sources]` entries
   are still honored.

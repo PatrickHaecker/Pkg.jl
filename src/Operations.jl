@@ -2169,8 +2169,21 @@ function rm(ctx::Context, pkgs::Vector{PackageSpec}; mode::PackageMode)
     filter!(ctx.env.project.compat) do (name, _)
         name == "julia" || name in keys(ctx.env.project.deps) || name in keys(ctx.env.project.extras) || name in keys(ctx.env.project.weakdeps)
     end
+    # Drop `[sources]` entries whose package is no longer declared anywhere in the
+    # workspace. A source for a dependency that another project still declares stays,
+    # and readonly projects are left untouched.
+    workspace_declared = union(keys(ctx.env.project.deps), keys(ctx.env.project.extras))
+    for (_, project) in ctx.env.workspace
+        union!(workspace_declared, keys(project.deps), keys(project.extras))
+    end
     filter!(ctx.env.project.sources) do (name, _)
-        name in keys(ctx.env.project.deps) || name in keys(ctx.env.project.extras)
+        name in workspace_declared
+    end
+    for (project_file, project) in ctx.env.workspace
+        Types.project_is_writable(project, project_file) || continue
+        filter!(project.sources) do (name, _)
+            name in workspace_declared
+        end
     end
     deps_names = union(keys(ctx.env.project.deps), keys(ctx.env.project.extras))
     filter!(ctx.env.project.targets) do (target, deps)
@@ -3859,6 +3872,7 @@ function show_update(env::EnvCache, registries::Vector{Registry.RegistryInstance
     old_env = EnvCache()
     old_env.project = env.original_project
     old_env.manifest = env.original_manifest
+    old_env.workspace = env.original_workspace
     status(env, registries; header = :Updating, mode = PKGMODE_COMBINED, env_diff = old_env, ignore_indent = false, io = io, hidden_upgrades_info)
     return nothing
 end
