@@ -206,12 +206,8 @@ function validate(project::Project; file = nothing)
         name in listed ||
             pkgerror("Compat `$name` not listed in `deps`, `weakdeps` or `extras` section" * location_string)
     end
-    # sources
-    listed_nonweak = listed_deps(project; include_weak = false)
-    for name in keys(project.sources)
-        name in listed_nonweak ||
-            pkgerror("Sources for `$name` not listed in `deps` or `extras` section" * location_string)
-    end
+    # Sources are validated at the workspace level (a `[sources]` entry is valid if
+    # some project in the workspace declares the package), so no per-project check here.
     return
 end
 

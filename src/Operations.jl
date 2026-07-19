@@ -164,67 +164,107 @@ end
 merge_pkg_source!(target::PackageSpec, source::PackageSpec) =
     merge_pkg_source!(target, source.path, source.repo)
 
-# In a workspace the same package can be a direct dependency of several projects,
-# each of which may point it at a source via `[sources]`. Merging those entries
-# only makes sense if they agree; otherwise the resulting source would depend on
-# the order the projects happen to be iterated in, so reject the configuration.
-function assert_no_conflicting_sources(pkgs)
-    paths = Set{String}()
-    repo_sources = Set{String}()
-    revs = Set{String}()
-    subdirs = Set{String}()
-    for pkg in pkgs
-        isnothing(pkg.path) || push!(paths, pkg.path)
-        isnothing(pkg.repo.source) || push!(repo_sources, pkg.repo.source)
-        isnothing(pkg.repo.rev) || push!(revs, pkg.repo.rev)
-        isnothing(pkg.repo.subdir) || push!(subdirs, pkg.repo.subdir)
+# Sources are workspace-wide: a `[sources]` entry in any project of the workspace
+# applies to the matching dependency wherever it is declared. Gather every entry
+# into one name-keyed table (paths converted to manifest-relative), erroring if two
+# projects specify conflicting sources for the same package. An entry whose package
+# is not declared in `deps`/`extras` of any project overrides nothing and is ignored.
+# A plain environment is a workspace of one, so this reduces to the single-project case.
+function collect_workspace_sources(env::EnvCache)
+    declared = Set{String}()
+    union!(declared, keys(env.project.deps), keys(env.project.extras))
+    for (_, project) in env.workspace
+        union!(declared, keys(project.deps), keys(project.extras))
     end
-    conflicts = String[]
-    if !isempty(paths) && (!isempty(repo_sources) || !isempty(revs))
-        push!(conflicts, "both a path and a repository")
+
+    sources = Dict{String, Tuple{Union{Nothing, String}, GitRepo}}()
+    add_project! = function (project::Project, project_file::String)
+        for name in keys(project.sources)
+            name in declared || continue
+            path, repo = get_path_repo(project, project_file, env.manifest_file, name)
+            prev = get(sources, name, nothing)
+            if prev === nothing
+                sources[name] = (path, repo)
+            else
+                prev_path, prev_repo = prev
+                same_path = (prev_path === nothing) == (path === nothing) &&
+                    (prev_path === nothing || normpath(prev_path) == normpath(path))
+                if !(same_path && prev_repo == repo)
+                    pkgerror(
+                        """
+                        Package `$name` has conflicting sources specified by different projects in the workspace.
+                        Make the `[sources]` entries for this package agree across the workspace."""
+                    )
+                end
+            end
+        end
     end
-    showvals(vals) = join((repr(v) for v in sort!(collect(vals))), ", ")
-    length(paths) > 1 && push!(conflicts, "paths $(showvals(paths))")
-    length(repo_sources) > 1 && push!(conflicts, "repositories $(showvals(repo_sources))")
-    length(revs) > 1 && push!(conflicts, "revisions $(showvals(revs))")
-    length(subdirs) > 1 && push!(conflicts, "subdirectories $(showvals(subdirs))")
-    isempty(conflicts) && return
-    pkgerror(
-        """
-        Package $(err_rep(first(pkgs))) has conflicting sources specified by different projects in the workspace: $(join(conflicts, "; ")).
-        Make the `[sources]` entries for this package agree across the workspace."""
-    )
+    add_project!(env.project, env.project_file)
+    for (project_file, project) in env.workspace
+        add_project!(project, project_file)
+    end
+    return sources
+end
+
+# Override a package's manifest-derived location with a `[sources]` entry, matching
+# the precedence rules used when a source is read from the active project.
+function apply_source!(pkg::PackageSpec, path::Union{Nothing, String}, repo::GitRepo)
+    if path !== nothing
+        # Path source takes precedence over the manifest: clear tree_hash and repo.
+        pkg.tree_hash = nothing
+        pkg.repo = GitRepo()
+        pkg.path = path
+    end
+    if repo.source !== nothing
+        # Repo source takes precedence over a manifest path.
+        pkg.path = nothing
+        pkg.repo.source = repo.source
+    end
+    if repo.rev !== nothing
+        pkg.repo.rev = repo.rev
+    end
+    if repo.subdir !== nothing
+        pkg.repo.subdir = repo.subdir
+    end
+    return pkg
+end
+
+# Apply the workspace source for `pkg` (looked up by name), if the workspace has one.
+function apply_ws_source!(pkg::PackageSpec, ws_sources::Dict{String, Tuple{Union{Nothing, String}, GitRepo}})
+    pkg.name === nothing && return pkg
+    entry = get(ws_sources, pkg.name, nothing)
+    entry === nothing || apply_source!(pkg, entry[1], entry[2])
+    return pkg
 end
 
 function load_direct_deps(
         env::EnvCache, pkgs::Vector{PackageSpec} = PackageSpec[];
-        preserve::PreserveLevel = PRESERVE_DIRECT
+        preserve::PreserveLevel = PRESERVE_DIRECT,
+        ws_sources::Dict{String, Tuple{Union{Nothing, String}, GitRepo}} = collect_workspace_sources(env)
     )
-    pkgs_direct = load_project_deps(env.project, env.project_file, env.manifest, env.manifest_file, pkgs; preserve)
+    pkgs_direct = load_project_deps(env.project, env.project_file, env.manifest, env.manifest_file, ws_sources, pkgs; preserve)
 
-    for (path, project) in env.workspace
-        append!(pkgs_direct, load_project_deps(project, path, env.manifest, env.manifest_file, pkgs; preserve))
+    for (project_file, project) in env.workspace
+        append!(pkgs_direct, load_project_deps(project, project_file, env.manifest, env.manifest_file, ws_sources, pkgs; preserve))
     end
 
-    unique_uuids = Set{UUID}(pkg.uuid for pkg in pkgs_direct)
-    for uuid in unique_uuids
-        idxs = findall(pkg -> pkg.uuid == uuid, pkgs_direct)
-        assert_no_conflicting_sources(view(pkgs_direct, idxs))
-        pkg = pkgs_direct[idxs[1]]
-        idx_to_drop = Int[]
-        for i in Iterators.drop(idxs, 1)
-            merge_pkg_source!(pkg, pkgs_direct[i])
-            push!(idx_to_drop, i)
-        end
-        sort!(unique!(idx_to_drop))
-        deleteat!(pkgs_direct, idx_to_drop)
+    # The same package can be a direct dependency of several workspace projects. Their
+    # sources are already applied uniformly from the workspace table, so the duplicates
+    # are equivalent; keep the first occurrence of each.
+    seen = Set{UUID}()
+    deduped = PackageSpec[]
+    for pkg in pkgs_direct
+        pkg.uuid in seen && continue
+        push!(seen, pkg.uuid)
+        push!(deduped, pkg)
     end
 
-    return vcat(pkgs, pkgs_direct)
+    return vcat(pkgs, deduped)
 end
 
 function load_project_deps(
-        project::Project, project_file::String, manifest::Manifest, manifest_file::String, pkgs::Vector{PackageSpec} = PackageSpec[];
+        project::Project, project_file::String, manifest::Manifest, manifest_file::String,
+        ws_sources::Dict{String, Tuple{Union{Nothing, String}, GitRepo}}, pkgs::Vector{PackageSpec} = PackageSpec[];
         preserve::PreserveLevel = PRESERVE_DIRECT
     )
     pkgs_direct = PackageSpec[]
@@ -236,21 +276,21 @@ function load_project_deps(
 
     for (name::String, uuid::UUID) in project.deps
         findfirst(pkg -> pkg.uuid == uuid, pkgs) === nothing || continue # do not duplicate packages
-        path, repo = get_path_repo(project, project_file, manifest_file, name)
         entry = manifest_info(manifest, uuid)
-        push!(
-            pkgs_direct, entry === nothing ?
-                PackageSpec(; uuid, name, path, repo) :
-                PackageSpec(;
-                    uuid = uuid,
-                    name = name,
-                    path = path === nothing ? entry.path : path,
-                    repo = repo == GitRepo() ? entry.repo : repo,
-                    pinned = entry.pinned,
-                    tree_hash = entry.tree_hash, # TODO should tree_hash be changed too?
-                    version = load_version(entry.version, isfixed(entry), preserve),
-                )
-        )
+        spec = entry === nothing ?
+            PackageSpec(; uuid, name) :
+            PackageSpec(;
+                uuid = uuid,
+                name = name,
+                path = entry.path,
+                repo = entry.repo,
+                pinned = entry.pinned,
+                tree_hash = entry.tree_hash, # TODO should tree_hash be changed too?
+                version = load_version(entry.version, isfixed(entry), preserve),
+            )
+        # A `[sources]` entry anywhere in the workspace overrides the manifest location.
+        apply_ws_source!(spec, ws_sources)
+        push!(pkgs_direct, spec)
     end
     return pkgs_direct
 end
@@ -283,25 +323,12 @@ function load_all_deps(
         preserve::PreserveLevel = PRESERVE_ALL
     )
     pkgs = load_manifest_deps(env.manifest, pkgs; preserve = preserve)
-    # Sources takes presedence over the manifest...
+    # Sources take precedence over the manifest and apply workspace-wide.
+    ws_sources = collect_workspace_sources(env)
     for pkg in pkgs
-        path, repo = get_path_repo(env.project, env.project_file, env.manifest_file, pkg.name)
-        if path !== nothing
-            # Path from [sources] takes precedence - clear tree_hash and repo from manifest
-            pkg.tree_hash = nothing
-            pkg.repo = GitRepo()  # Clear any repo info
-            pkg.path = path
-        end
-        if repo.source !== nothing
-            # Repo from [sources] takes precedence - clear path from manifest
-            pkg.path = nothing
-            pkg.repo.source = repo.source
-        end
-        if repo.rev !== nothing
-            pkg.repo.rev = repo.rev
-        end
+        apply_ws_source!(pkg, ws_sources)
     end
-    return load_direct_deps(env, pkgs; preserve = preserve)
+    return load_direct_deps(env, pkgs; preserve = preserve, ws_sources)
 end
 
 function load_all_deps_loadable(env::EnvCache)
@@ -621,7 +648,7 @@ isfixed(pkg) = !is_tracking_registry(pkg) || pkg.pinned
 function collect_developed!(env::EnvCache, pkg::PackageSpec, developed::Vector{PackageSpec})
     source = source_path(env.manifest_file, pkg)
     source_env = EnvCache(projectfile_path(source))
-    pkgs = load_project_deps(source_env.project, source_env.project_file, source_env.manifest, source_env.manifest_file)
+    pkgs = load_project_deps(source_env.project, source_env.project_file, source_env.manifest, source_env.manifest_file, collect_workspace_sources(source_env))
     for pkg in pkgs
         if any(x -> x.uuid == pkg.uuid, developed)
             continue
@@ -3442,7 +3469,7 @@ function diff_array(old_env::Union{EnvCache, Nothing}, new_env::EnvCache; manife
     if workspace
         new = manifest ? load_all_deps(new_env) : load_direct_deps(new_env)
     else
-        new = manifest ? load_all_deps_loadable(new_env) : load_project_deps(new_env.project, new_env.project_file, new_env.manifest, new_env.manifest_file)
+        new = manifest ? load_all_deps_loadable(new_env) : load_project_deps(new_env.project, new_env.project_file, new_env.manifest, new_env.manifest_file, collect_workspace_sources(new_env))
     end
 
     T, S = Union{UUID, Nothing}, Union{PackageSpec, Nothing}
@@ -3452,7 +3479,7 @@ function diff_array(old_env::Union{EnvCache, Nothing}, new_env::EnvCache; manife
     if workspace
         old = manifest ? load_all_deps(old_env) : load_direct_deps(old_env)
     else
-        old = manifest ? load_all_deps_loadable(old_env) : load_project_deps(old_env.project, old_env.project_file, old_env.manifest, old_env.manifest_file)
+        old = manifest ? load_all_deps_loadable(old_env) : load_project_deps(old_env.project, old_env.project_file, old_env.manifest, old_env.manifest_file, collect_workspace_sources(old_env))
     end
     # merge old and new into single array
     all_uuids = union(T[pkg.uuid for pkg in old], T[pkg.uuid for pkg in new])
