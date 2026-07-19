@@ -323,6 +323,160 @@ end
     end
 end
 
+# `[sources]` is workspace-wide: an entry in one project applies to a dependency
+# declared in another, and newly created external sources are placed at the first
+# writable project from the root down.
+@testset "workspace-wide [sources]: root entry applies to a member's dependency" begin
+    mktempdir() do dir
+        cd(dir) do
+            foo_uuid = "44444444-4444-4444-4444-444444444444"
+            mkpath(joinpath("Foo", "src"))
+            write(joinpath("Foo", "Project.toml"), """
+                name = "Foo"
+                uuid = "$foo_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("Foo", "src", "Foo.jl"), "module Foo\nend\n")
+            # The root holds the source but does not declare Foo; the member declares it.
+            write("Project.toml", """
+                [workspace]
+                projects = ["member"]
+
+                [sources]
+                Foo = {path = "Foo"}
+                """)
+            mkpath("member")
+            write(joinpath("member", "Project.toml"), """
+                [deps]
+                Foo = "$foo_uuid"
+                """)
+            with_current_env() do
+                Pkg.activate("member")
+                Pkg.resolve()
+                manifest = TOML.parsefile("Manifest.toml")
+                @test only(manifest["deps"]["Foo"])["path"] == "Foo"
+                # The member gets no source of its own; the root's entry is used.
+                @test !haskey(TOML.parsefile(joinpath("member", "Project.toml")), "sources")
+            end
+        end
+    end
+end
+
+@testset "workspace-wide [sources]: new external source placed at the writable root" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "55555555-5555-5555-5555-555555555555"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "[workspace]\nprojects = [\"member\"]\n")
+            mkpath("member")
+            write(joinpath("member", "Project.toml"), "[deps]\n")
+            with_current_env() do
+                Pkg.activate("member")
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                root_proj = TOML.parsefile("Project.toml")
+                member_proj = TOML.parsefile(joinpath("member", "Project.toml"))
+                @test haskey(get(root_proj, "sources", Dict()), "ExtDep")
+                @test !haskey(get(member_proj, "sources", Dict()), "ExtDep")
+                @test haskey(member_proj["deps"], "ExtDep")
+            end
+        end
+    end
+end
+
+@testset "workspace-wide [sources]: rm drops a source once nothing declares it" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "88888888-8888-8888-8888-888888888888"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "[workspace]\nprojects = [\"member\"]\n")
+            mkpath("member")
+            write(joinpath("member", "Project.toml"), "[deps]\n")
+            with_current_env() do
+                Pkg.activate("member")
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                # The source landed in the root, away from the member that declares the dep.
+                @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                Pkg.rm("ExtDep")
+                # Nothing declares ExtDep anymore, so its source is dropped everywhere and an
+                # add/remove round-trip leaves no dangling entry behind.
+                @test !haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                @test !haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "sources", Dict()), "ExtDep")
+                @test !haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "deps", Dict()), "ExtDep")
+            end
+        end
+    end
+end
+
+@testset "workspace-wide [sources]: rm keeps a source another project still needs" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "99999999-9999-9999-9999-999999999999"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "[workspace]\nprojects = [\"m1\", \"m2\"]\n")
+            mkpath("m1")
+            write(joinpath("m1", "Project.toml"), "[deps]\n")
+            mkpath("m2")
+            write(joinpath("m2", "Project.toml"), "[deps]\n")
+            with_current_env() do
+                Pkg.activate("m1")
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                Pkg.activate("m2")
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                Pkg.activate("m1")
+                Pkg.rm("ExtDep")
+                # m2 still declares ExtDep, so the shared source must stay.
+                @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                @test haskey(get(TOML.parsefile(joinpath("m2", "Project.toml")), "deps", Dict()), "ExtDep")
+                @test !haskey(get(TOML.parsefile(joinpath("m1", "Project.toml")), "deps", Dict()), "ExtDep")
+            end
+        end
+    end
+end
+
+@testset "workspace-wide [sources]: readonly root falls back to the active project" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "66666666-6666-6666-6666-666666666666"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "readonly = true\n\n[workspace]\nprojects = [\"member\"]\n")
+            mkpath("member")
+            write(joinpath("member", "Project.toml"), "[deps]\n")
+            with_current_env() do
+                Pkg.activate("member")
+                Pkg.develop(path = joinpath(dir, "ExtDep"))
+                # Root is readonly, so the source falls back to the active member.
+                @test !haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
+                @test haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "sources", Dict()), "ExtDep")
+            end
+        end
+    end
+end
+
 @testset "selective workspace instantiate" begin
     mktempdir() do dir
         path = copy_test_package(dir, "WorkspaceTestInstantiate")
