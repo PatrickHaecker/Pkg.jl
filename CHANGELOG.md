@@ -9,6 +9,9 @@ Pkg v1.14 Release Notes
 - Pkg no longer creates a `[sources]` entry for a dependency that is itself a project in the same workspace. Such a
   dependency is already located through workspace membership, so the entry was redundant. Existing `[sources]` entries
   are still honored.
+- A `[sources]` entry that matches no dependency anywhere in the workspace is now reported with a warning, since such
+  an entry (a stale or mistyped one) has no effect. Removing a dependency drops its `[sources]` entry automatically
+  once no project in the workspace still declares it, so an ordinary `rm` does not trigger the warning.
 - `Pkg.instantiate` now accepts an `update_on_mismatch::Bool` keyword argument (and a corresponding `-u` /
   `--update_on_mismatch` REPL flag) that falls back to `Pkg.update()` when the manifest does not match the project
   or was resolved with a different Julia minor version, instead of warning or erroring. Useful for tooling and

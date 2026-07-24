@@ -167,10 +167,10 @@ merge_pkg_source!(target::PackageSpec, source::PackageSpec) =
 # Sources are workspace-wide: a `[sources]` entry in any project of the workspace
 # applies to the matching dependency wherever it is declared. Gather every entry
 # into one name-keyed table (paths converted to manifest-relative), erroring if two
-# projects specify conflicting sources for the same package. An entry whose package
-# is not declared in `deps`/`extras` of any project overrides nothing and is ignored.
-# A plain environment is a workspace of one, so this reduces to the single-project case.
-function collect_workspace_sources(env::EnvCache)
+# projects specify conflicting sources for the same package. Only entries whose package
+# is declared in `deps`/`extras` are effective. Non-effective entries are ignored by
+# default or reported as a warning when `validate` is set.
+function collect_workspace_sources(env::EnvCache; validate::Bool = false)
     declared = Set{String}()
     union!(declared, keys(env.project.deps), keys(env.project.extras))
     for (_, project) in env.workspace
@@ -180,7 +180,10 @@ function collect_workspace_sources(env::EnvCache)
     sources = Dict{String, Tuple{Union{Nothing, String}, GitRepo}}()
     add_project! = function (project::Project, project_file::String)
         for name in keys(project.sources)
-            name in declared || continue
+            if name ∉ declared
+                validate && @warn "The `[sources]` entry for `$name` in `$project_file` matches no dependency in the workspace; it has no effect. Remove it or add the dependency."
+                continue
+            end
             path, repo = get_path_repo(project, project_file, env.manifest_file, name)
             prev = get(sources, name, nothing)
             if prev === nothing
@@ -3883,6 +3886,8 @@ function status(
         io::IO, workspace::Bool = false, outdated::Bool = false, deprecated::Bool = false, extensions::Bool = false, hidden_upgrades_info::Bool = false, show_usagetips::Bool = true
     )
     io == Base.devnull && return
+    # Warn about `[sources]` entries that match no workspace dependency.
+    collect_workspace_sources(env; validate = true)
     # if a package, print header
     if header === nothing && env.pkg !== nothing
         readonly_status = env.project.readonly ? " (readonly)" : ""

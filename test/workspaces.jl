@@ -408,12 +408,17 @@ end
                 Pkg.develop(path = joinpath(dir, "ExtDep"))
                 # The source landed in the root, away from the member that declares the dep.
                 @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
-                Pkg.rm("ExtDep")
+                logs = Test.TestLogger()
+                Base.CoreLogging.with_logger(logs) do
+                    Pkg.rm("ExtDep"; io = IOBuffer())
+                end
                 # Nothing declares ExtDep anymore, so its source is dropped everywhere and an
                 # add/remove round-trip leaves no dangling entry behind.
                 @test !haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
                 @test !haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "sources", Dict()), "ExtDep")
                 @test !haskey(get(TOML.parsefile(joinpath("member", "Project.toml")), "deps", Dict()), "ExtDep")
+                # Removing the last declaration cleans the source, so no orphan warning fires.
+                @test !any(r -> r.level >= Base.CoreLogging.Warn && occursin("ExtDep", r.message), logs.logs)
             end
         end
     end
@@ -447,6 +452,30 @@ end
                 @test haskey(get(TOML.parsefile("Project.toml"), "sources", Dict()), "ExtDep")
                 @test haskey(get(TOML.parsefile(joinpath("m2", "Project.toml")), "deps", Dict()), "ExtDep")
                 @test !haskey(get(TOML.parsefile(joinpath("m1", "Project.toml")), "deps", Dict()), "ExtDep")
+            end
+        end
+    end
+end
+
+@testset "workspace-wide [sources]: warns about a source matching no dependency" begin
+    mktempdir() do dir
+        cd(dir) do
+            ext_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            mkpath(joinpath("ExtDep", "src"))
+            write(joinpath("ExtDep", "Project.toml"), """
+                name = "ExtDep"
+                uuid = "$ext_uuid"
+                version = "0.1.0"
+                """)
+            write(joinpath("ExtDep", "src", "ExtDep.jl"), "module ExtDep\nend\n")
+            write("Project.toml", "[workspace]\nprojects = [\"member\"]\n")
+            mkpath("member")
+            # A hand-written [sources] entry for a package that no project declares.
+            write(joinpath("member", "Project.toml"), "[sources]\nGhost = { path = \"ghost\" }\n")
+            with_current_env() do
+                Pkg.activate("member")
+                # Use a real IO (not the suppressed default) so the status summary runs.
+                @test_logs (:warn, r"Ghost") match_mode = :any Pkg.develop(path = joinpath(dir, "ExtDep"); io = IOBuffer())
             end
         end
     end
